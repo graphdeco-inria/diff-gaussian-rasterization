@@ -581,7 +581,14 @@ renderCUDA(
 
 			// Different waves and tiles can still contribute to the same Gaussian.
 			for (const auto& g : grads)
+            {
+#ifndef DGR_DISABLE_UNSAFE_ATOMICS
+                // Requires 4-byte aligned, coarse-grained device memory. May flush subnormals.
+                unsafeAtomicAdd(g.dst, g.value);
+#else
 				atomicAdd(g.dst, g.value);
+#endif
+            }
 #else
 			// Update gradients w.r.t. 2D mean position of the Gaussian
 			atomicAdd(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx * ddelx_dx);
