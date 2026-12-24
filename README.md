@@ -38,6 +38,33 @@ depth sorting, alpha thresholds, and culling in a scene with 65,537 points.
 Run `python tests/test_rasterizer.py -k finite_differences` for just the numerical
 gradient check. Direct invocation exits with an error if no GPU is available.
 
+### Full-resolution Waymo rasterizer benchmark
+
+Use the same extension as the tests above, with NumPy and Pillow installed.
+Pass trusted Waymo ZIPs under `--data-root` (default `~/Downloads/pilotd`)
+with matching images, camera intrinsics and sparse LiDAR depth dictionaries.
+The script streams frames directly from each archive at the original PNG dimensions.
+
+```sh
+python tests/benchmark_rasterizer.py --datasets 001 031 --variant both
+python tests/benchmark_rasterizer.py --datasets 031 --frames 0 98 198 --cameras 0 1 2
+python tests/benchmark_rasterizer.py --datasets 031 --concurrency 2 --platform rocm
+```
+
+Each view uses one fixed Gaussian per valid depth sample, with a pinhole camera,
+a nominal two-pixel scale and color taken from the source pixel. The RGB and
+degree-3 SH variants use the same colors. This measures rasterization with a
+full-image L1 loss and gradients. It excludes optimizer updates, densification
+and other Street Gaussians training stages.
+
+By default, every frame and camera gets 10 warmup steps and 20 measured steps.
+Adjust these with `--warmup` and `--iterations`. Each run in `build/performance/`
+records the device and arguments, per-view JSONL timings and a CSV summary by
+scene, variant and native resolution. GPU event times include visibility,
+forward, loss and backward. Synchronized wall throughput excludes data loading,
+transfer, warmup and checks. With two processes, throughput counts both workers
+over their shared interval. Peak memory is PyTorch allocation per worker.
+
 ### Standalone CMake library
 
 CUDA is the default. The HIP option requires CMake 3.21 or newer. Both builds
