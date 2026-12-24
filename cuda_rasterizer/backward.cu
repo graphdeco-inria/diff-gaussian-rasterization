@@ -392,6 +392,15 @@ __global__ void preprocessCUDA(
 		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
 }
 
+#if defined(__HIP__) && defined(__AMDGCN__) && !defined(DGR_DISABLE_RDNA3) && \
+	defined(__has_builtin)
+#if __has_builtin(__builtin_amdgcn_wave_reduce_fadd_f32) && \
+	__has_builtin(__builtin_amdgcn_wave_reduce_max_u32) && \
+	__has_builtin(__builtin_amdgcn_readfirstlane)
+#define DGR_WAVE_REDUCTION
+#endif
+#endif
+
 // Backward version of the rendering procedure.
 template <uint32_t C>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
@@ -442,6 +451,12 @@ renderCUDA(
 	// Gaussian is known from each pixel from the forward.
 	uint32_t contributor = toDo;
 	const int last_contributor = inside ? n_contrib[pix_id] : 0;
+#ifdef DGR_WAVE_REDUCTION
+	const int replay_limit = __builtin_amdgcn_wave_reduce_max_u32(last_contributor, 0);
+	// One slot per color, two mean coordinates, three conic entries and opacity.
+	struct Gradient { float* dst; float value; };
+	Gradient grads[C + 6];
+#endif
 
 	float accum_rec[C] = { 0 };
 	float dL_dpixel[C];
@@ -476,7 +491,14 @@ renderCUDA(
 		block.sync();
 
 		// Iterate over Gaussians
-		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+#ifdef DGR_WAVE_REDUCTION
+		// Skip only Gaussians behind every pixel in the wave, keeping j uniform.
+		const int first = max(0, toDo - replay_limit);
+		contributor = toDo - first;
+#else
+		constexpr int first = 0;
+#endif
+		for (int j = first; !done && j < min(BLOCK_SIZE, toDo); j++)
 		{
 			// Keep track of current Gaussian ID. Skip, if this one
 			// is behind the last contributor for this pixel.
@@ -515,9 +537,13 @@ renderCUDA(
 				const float dL_dchannel = dL_dpixel[ch];
 				dL_dalpha += (c - accum_rec[ch]) * dL_dchannel;
 				// Update the gradients w.r.t. color of the Gaussian. 
+#ifdef DGR_WAVE_REDUCTION
+				grads[ch] = { &dL_dcolors[global_id * C + ch], dchannel_dcolor * dL_dchannel };
+#else
 				// Atomic, since this pixel is just one of potentially
 				// many that were affected by this Gaussian.
 				atomicAdd(&(dL_dcolors[global_id * C + ch]), dchannel_dcolor * dL_dchannel);
+#endif
 			}
 			dL_dalpha *= T;
 			// Update last alpha (to be used in the next iteration)
@@ -538,6 +564,25 @@ renderCUDA(
 			const float dG_ddelx = -gdx * con_o.x - gdy * con_o.y;
 			const float dG_ddely = -gdy * con_o.z - gdx * con_o.y;
 
+#ifdef DGR_WAVE_REDUCTION
+			grads[C + 0] = { &dL_dmean2D[global_id].x, dL_dG * dG_ddelx * ddelx_dx };
+			grads[C + 1] = { &dL_dmean2D[global_id].y, dL_dG * dG_ddely * ddely_dy };
+			grads[C + 2] = { &dL_dconic2D[global_id].x, -0.5f * gdx * d.x * dL_dG };
+			grads[C + 3] = { &dL_dconic2D[global_id].y, -0.5f * gdx * d.y * dL_dG };
+			grads[C + 4] = { &dL_dconic2D[global_id].w, -0.5f * gdy * d.y * dL_dG };
+			grads[C + 5] = { &dL_dopacity[global_id], G * dL_dalpha };
+
+			for (auto& g : grads)
+				g.value = __builtin_amdgcn_wave_reduce_fadd_f32(g.value, 0);
+			// Lane zero may be culled. Only the first active pixel writes.
+			const unsigned rank = block.thread_rank();
+			if (rank != __builtin_amdgcn_readfirstlane(rank))
+				continue;
+
+			// Different waves and tiles can still contribute to the same Gaussian.
+			for (const auto& g : grads)
+				atomicAdd(g.dst, g.value);
+#else
 			// Update gradients w.r.t. 2D mean position of the Gaussian
 			atomicAdd(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx * ddelx_dx);
 			atomicAdd(&dL_dmean2D[global_id].y, dL_dG * dG_ddely * ddely_dy);
@@ -549,6 +594,7 @@ renderCUDA(
 
 			// Update gradients w.r.t. opacity of the Gaussian
 			atomicAdd(&(dL_dopacity[global_id]), G * dL_dalpha);
+#endif
 		}
 	}
 }
